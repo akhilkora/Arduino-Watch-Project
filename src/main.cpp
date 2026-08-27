@@ -14,18 +14,17 @@ const char* WIFI_PASSWORD = "Copper#157";
 
 const char* LATITUDE  = "41.8781";     // default = Chicago
 const char* LONGITUDE = "-87.6298";
-const char* TIMEZONE  = "CST6CDT,M3.2.0,M11.1.0";      // primary (US Central)
+const char* TIMEZONE  = "CST6CDT,M3.2.0,M11.1.0";
 
-// Second time zone for the World Clock page (POSIX TZ string + label)
 const char* TIMEZONE2 = "GMT0BST,M3.5.0/1,M10.5.0";    // London
 const char* CITY2     = "LONDON";
 
-// Countdown target date + label
 int  cdYear = 2027, cdMonth = 1, cdDay = 1;
 const char* cdLabel = "NEW YEAR";
 
-// Pomodoro durations (minutes)
 const int POMO_WORK = 25, POMO_SHORT = 5, POMO_LONG = 15, POMO_LONG_EVERY = 4;
+
+const unsigned long SLEEP_TIMEOUT = 120000UL;  // idle time before display sleeps (ms)
 // =====================================================
 
 #define SCREEN_WIDTH  128
@@ -46,6 +45,10 @@ const char* menuNames[MENU_COUNT] = {
   "CLOCK", "WEATHER", "FORECAST", "WORLD CLOCK", "STOPWATCH",
   "TIMER", "POMODORO", "COUNTDOWN", "SYSTEM", "SETTINGS"
 };
+
+// ---- sleep / wallpaper ----
+bool asleep = false;
+bool onWallpaper = false;
 
 // ---- settings ----
 bool use24h = false;
@@ -85,7 +88,7 @@ bool timerRunning = false;
 unsigned long timerEndMs = 0, timerLastSetMs = 0;
 
 // ---- pomodoro ----
-int  pomoPhase = 0;     // 0 idle, 1 work, 2 break
+int  pomoPhase = 0;
 int  pomoSession = 0;
 long pomoRemainingMs = 0, pomoTotalMs = 0;
 unsigned long pomoEndMs = 0;
@@ -103,9 +106,15 @@ unsigned long stopwatchElapsed() {
   return e;
 }
 void blinkLed() { digitalWrite(LED_PIN, HIGH); ledOffAt = millis() + BLINK_MS; }
+
+void goToSleep() { display.ssd1306_command(SSD1306_DISPLAYOFF); asleep = true; onWallpaper = false; }
+void wakeDisplay() { display.ssd1306_command(SSD1306_DISPLAYON); asleep = false; }
+
 void triggerAlert(const char* m) {
   strncpy(alertMsg, m, sizeof(alertMsg) - 1); alertMsg[sizeof(alertMsg) - 1] = 0;
-  alerting = true; alertSince = millis();
+  alerting = true; alertSince = millis(); lastInteraction = millis();
+  if (asleep) wakeDisplay();
+  onWallpaper = false;
 }
 void applyBrightness() {
   display.ssd1306_command(SSD1306_SETCONTRAST);
@@ -150,7 +159,17 @@ void drawFooter(const char* txt) {
   display.setCursor(7, 55); display.print(txt);
 }
 
-// weather icon (~x,y top-left, ~22px)
+// white text with a black halo, so it stays readable over busy graphics
+void drawOutlinedText(int x, int y, int size, const char* txt) {
+  display.setTextSize(size);
+  display.setTextColor(SSD1306_BLACK);
+  for (int dx = -1; dx <= 1; dx++)
+    for (int dy = -1; dy <= 1; dy++)
+      if (dx || dy) { display.setCursor(x+dx, y+dy); display.print(txt); }
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(x, y); display.print(txt);
+}
+
 void drawWeatherIcon(int x, int y, int code) {
   bool sun = (code == 0 || code == 1);
   bool cloud = (code >= 1 && code != -1);
@@ -161,9 +180,7 @@ void drawWeatherIcon(int x, int y, int code) {
     display.fillCircle(x+8, y+8, 5, SSD1306_WHITE);
     for (int a = 0; a < 8; a++) {
       float ang = a * PI / 4;
-      int x1 = x+8 + cos(ang)*8, y1 = y+8 + sin(ang)*8;
-      int x2 = x+8 + cos(ang)*11, y2 = y+8 + sin(ang)*11;
-      display.drawLine(x1, y1, x2, y2, SSD1306_WHITE);
+      display.drawLine(x+8+cos(ang)*8, y+8+sin(ang)*8, x+8+cos(ang)*11, y+8+sin(ang)*11, SSD1306_WHITE);
     }
   }
   if (cloud && !sun) {
@@ -188,8 +205,7 @@ String weatherText(int code) {
   if (code >= 95) return "STORM";
   return "--";
 }
-
-void copyHHMM(const char* iso, char* out) {   // "....T06:12" -> "06:12"
+void copyHHMM(const char* iso, char* out) {
   if (iso && strlen(iso) >= 16) { strncpy(out, iso + 11, 5); out[5] = 0; }
   else strcpy(out, "--:--");
 }
@@ -236,61 +252,131 @@ void onTap() {
 }
 void onHold() {
   blinkLed(); lastInteraction = millis();
-  if (view == V_CLOCK) { use24h = !use24h; return; }        // toggle 12/24h from home
+  if (view == V_CLOCK) { use24h = !use24h; return; }
   if (view == V_MENU) {
     if (menuIndex == 0) view = V_CLOCK;
     else { currentPage = menuIndex; view = V_PAGE; }
     return;
   }
   if (view == V_PAGE) {
-    if (currentPage == 4) {                                  // stopwatch
+    if (currentPage == 4) {
       unsigned long e = stopwatchElapsed();
       if (swRunning) { swAccumulated += millis() - swStartMillis; swRunning = false; }
       else if (e == 0) { swStartMillis = millis(); swRunning = true; }
       else swAccumulated = 0;
-    } else if (currentPage == 5) {                           // timer
+    } else if (currentPage == 5) {
       if (timerRunning) { timerRunning = false; timerRemainingMs = 0; timerPresetIdx = -1; timerLastSetMs = 0; }
       else {
         timerPresetIdx = (timerPresetIdx + 1) % NUM_TIMER_PRESETS;
         timerRemainingMs = (long)timerPresets[timerPresetIdx] * 1000L;
         timerLastSetMs = millis();
       }
-    } else if (currentPage == 6) {                           // pomodoro
+    } else if (currentPage == 6) {
       if (pomoPhase == 0) {
         pomoPhase = 1; pomoSession = 0;
         pomoTotalMs = (long)POMO_WORK * 60000L; pomoRemainingMs = pomoTotalMs;
         pomoEndMs = millis() + pomoTotalMs;
       } else { pomoPhase = 0; pomoRemainingMs = 0; }
-    } else if (currentPage == 9) {                           // settings: brightness
+    } else if (currentPage == 9) {
       brightIdx = (brightIdx + 1) % 3; applyBrightness();
     }
   }
 }
 
 // ---------- screens ----------
+// ---- car sprites ----
+void drawMiniCar(int x, int baseY) {          // mini cybertruck wedge, ~20px wide
+  display.fillTriangle(x+19, baseY-4, x+9, baseY-10, x, baseY-6, SSD1306_WHITE);
+  display.fillTriangle(x+19, baseY-4, x, baseY-6, x, baseY-3, SSD1306_WHITE);
+  display.fillTriangle(x+19, baseY-4, x, baseY-3, x+19, baseY-3, SSD1306_WHITE);
+  display.fillCircle(x+5,  baseY-1, 2, SSD1306_WHITE);
+  display.fillCircle(x+14, baseY-1, 2, SSD1306_WHITE);
+  display.drawPixel(x+5,  baseY-1, SSD1306_BLACK);
+  display.drawPixel(x+14, baseY-1, SSD1306_BLACK);
+}
+
+// CYBERTRUCK: big angular wedge, centered at cx, wheels on baseY
+void drawBigCar(int cx, int baseY) {
+  int ftX=cx+36, ftY=baseY-7;    // front tip (top of front slope)
+  int apX=cx+8,  apY=baseY-24;   // roof apex
+  int rtX=cx-36, rtY=baseY-14;   // rear top
+  int rbX=cx-36, rbY=baseY-4;    // rear bottom
+  int fbX=cx+36, fbY=baseY-4;    // front bottom
+  display.fillTriangle(ftX,ftY, apX,apY, rtX,rtY, SSD1306_WHITE);
+  display.fillTriangle(ftX,ftY, rtX,rtY, rbX,rbY, SSD1306_WHITE);
+  display.fillTriangle(ftX,ftY, rbX,rbY, fbX,fbY, SSD1306_WHITE);
+  // angular window slit (black), following the roofline
+  for (int o = 0; o < 3; o++) display.drawLine(cx+6, baseY-20-o, cx-24, baseY-13-o, SSD1306_BLACK);
+  // wheels with rims
+  int wl = cx-20, wr = cx+20;
+  display.fillCircle(wl, baseY-2, 7, SSD1306_WHITE);
+  display.fillCircle(wr, baseY-2, 7, SSD1306_WHITE);
+  display.fillCircle(wl, baseY-2, 3, SSD1306_BLACK);
+  display.fillCircle(wr, baseY-2, 3, SSD1306_BLACK);
+  display.drawPixel(wl, baseY-2, SSD1306_WHITE);
+  display.drawPixel(wr, baseY-2, SSD1306_WHITE);
+  // front light bar
+  display.drawLine(cx+35, baseY-7, cx+35, baseY-4, SSD1306_WHITE);
+}
+
+// animated wind streaks flowing past (leftward)
+void drawWind() {
+  const int lanes[5] = {18, 26, 34, 44, 50};
+  const int len[5]   = {16, 22, 12, 20, 14};
+  const int spd[5]   = {26, 20, 34, 18, 30};   // smaller = faster
+  for (int i = 0; i < 5; i++) {
+    int phase = (int)((millis() / spd[i]) % 40);
+    for (int k = -1; k * 40 < SCREEN_WIDTH + 40; k++) {
+      int x = k * 40 - phase;
+      display.drawFastHLine(x, lanes[i], len[i], SSD1306_WHITE);
+    }
+  }
+}
+
+void drawWallpaper() {
+  display.clearDisplay();
+  drawWind();                                                        // wind behind everything
+  int baseY = 48, cx = 64;
+  display.drawFastHLine(0, baseY + 5, SCREEN_WIDTH, SSD1306_WHITE);  // road
+  for (int x = -((int)((millis()/60) % 16)); x < SCREEN_WIDTH; x += 16)
+    display.drawFastHLine(x, baseY + 7, 8, SSD1306_WHITE);           // scrolling road dashes
+  drawBigCar(cx, baseY);                                             // the truck is the star
+  struct tm t; char hm[8] = "--:--";
+  if (getLocalTime(&t, 0)) fmtClock(t, hm, sizeof(hm));
+  display.setTextColor(SSD1306_WHITE); display.setTextSize(1);
+  display.setCursor(3, 2); display.print(hm);                        // small time, corner
+  if ((millis()/600) % 2 == 0) {
+    const char* h = "PRESS TO UNLOCK";
+    display.setCursor((SCREEN_WIDTH - (int)strlen(h)*6)/2, 57); display.print(h);
+  }
+  display.display();
+}
+
 void drawClock() {
-  display.clearDisplay(); drawCorners(); drawHeader("CLOCK");
+  display.clearDisplay();
+  // ---- same scene as the pomodoro page (the background) ----
+  drawWind();
+  int baseY = 46, cx = 64;
+  display.drawFastHLine(0, baseY + 5, SCREEN_WIDTH, SSD1306_WHITE);
+  for (int x = -((int)((millis()/50) % 16)); x < SCREEN_WIDTH; x += 16)
+    display.drawFastHLine(x, baseY + 7, 8, SSD1306_WHITE);
+  drawBigCar(cx, baseY);
+  // ---- clock info layered on top ----
   struct tm t; bool have = getLocalTime(&t, 0);
-  char hm[8] = "--:--", sec[4] = "", ap[4] = "", dateStr[24] = "--";
+  char hm[8] = "--:--", ap[4] = "", dateStr[24] = "--";
   if (have) {
     fmtClock(t, hm, sizeof(hm));
-    strftime(sec, sizeof(sec), "%S", &t);
     if (!use24h) strftime(ap, sizeof(ap), "%p", &t);
     strftime(dateStr, sizeof(dateStr), "%a %b %d", &t);
   }
   if ((millis() / 500) % 2 == 0) for (int i = 0; hm[i]; i++) if (hm[i] == ':') hm[i] = ' ';
-  int ox = 0, oy = 0;
-  if (millis() - lastInteraction > 300000UL) {              // burn-in drift
-    unsigned long p = millis() / 60000UL;
-    ox = (int)(p % 7) - 3; oy = (int)((p / 7) % 5) - 2;
-  }
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(3); display.setCursor(6 + ox, 20 + oy); display.print(hm);
-  display.setTextSize(1);
-  display.setCursor(104 + ox, 20 + oy); display.print(ap);
-  display.setCursor(104 + ox, 30 + oy); display.print(sec);
-  display.setCursor(7 + ox, 45 + oy); display.print(dateStr);
-  drawFooter(use24h ? "TAP:MENU HOLD:12H" : "TAP:MENU HOLD:24H");
+  int tw = strlen(hm) * 12;                 // size-2 digits
+  int tx = 3;                               // time on the left
+  drawOutlinedText(tx, 6, 2, hm);
+  // date + AM/PM stacked just to the right of the time
+  drawOutlinedText(tx + tw + 4, 3, 1, dateStr);
+  drawOutlinedText(tx + tw + 4, 13, 1, ap);
+  drawOutlinedText(3, 56, 1, use24h ? "TAP:MENU HOLD:12H" : "TAP:MENU HOLD:24H");
   display.display();
 }
 
@@ -309,8 +395,8 @@ void drawMenu() {
     }
     display.setCursor(13, y); display.print(menuNames[idx]);
   }
-  if (start > 0) display.fillTriangle(122, 14, 126, 14, 124, 11, SSD1306_WHITE);           // up arrow
-  if (start + VIS < MENU_COUNT) display.fillTriangle(122, 59, 126, 59, 124, 62, SSD1306_WHITE); // down
+  if (start > 0) display.fillTriangle(122, 14, 126, 14, 124, 11, SSD1306_WHITE);
+  if (start + VIS < MENU_COUNT) display.fillTriangle(122, 59, 126, 59, 124, 62, SSD1306_WHITE);
   display.display();
 }
 
@@ -355,8 +441,6 @@ void drawForecast() {
 void drawWorldClock() {
   display.clearDisplay(); drawCorners(); drawHeader("WORLD CLOCK");
   display.setTextColor(SSD1306_WHITE);
-  char loc[16]; struct tm t;
-  if (getLocalTime(&t, 0)) { char b[8]; fmtClock(t, b, sizeof(b)); }
   char other[16]; timeInZone(TIMEZONE2, other, sizeof(other));
   display.setTextSize(1); display.setCursor(7, 18); display.print(CITY2);
   display.setTextSize(2); display.setCursor(7, 30); display.print(other);
@@ -400,21 +484,34 @@ void drawTimer() {
 }
 
 void drawPomodoro() {
-  display.clearDisplay(); drawCorners(); drawHeader("POMODORO");
-  display.setTextColor(SSD1306_WHITE);
-  long ms = pomoRemainingMs < 0 ? 0 : pomoRemainingMs;
-  int s = ms / 1000; char buf[16]; sprintf(buf, "%02d:%02d", s/60, s%60);
-  display.setTextSize(1); display.setCursor(7, 15);
-  if (pomoPhase == 1) display.print("[ WORK ]");
-  else if (pomoPhase == 2) display.print("[ BREAK ]");
-  else display.print("[ READY ]");
-  display.setCursor(70, 15); display.print("SES "); display.print(pomoSession);
-  display.setTextSize(2); display.setCursor(6, 26); display.print(buf);
-  if (pomoPhase != 0 && pomoTotalMs > 0) {
-    int w = (int)(118L * pomoRemainingMs / pomoTotalMs);
-    display.drawRect(5, 47, 118, 5, SSD1306_WHITE);
-    if (w > 0) display.fillRect(5, 47, w, 5, SSD1306_WHITE);
-  } else drawFooter(pomoPhase == 0 ? "HOLD:START TAP:BACK" : "HOLD:STOP TAP:BACK");
+  display.clearDisplay();
+  drawWind();
+  int baseY = 46, cx = 64;
+  display.drawFastHLine(0, baseY + 5, SCREEN_WIDTH, SSD1306_WHITE);          // road
+  for (int x = -((int)((millis()/50) % 16)); x < SCREEN_WIDTH; x += 16)
+    display.drawFastHLine(x, baseY + 7, 8, SSD1306_WHITE);
+  // progress -> checkered finish line slides in from the right
+  float frac = 0.0f;
+  if (pomoPhase != 0 && pomoTotalMs > 0) frac = 1.0f - (float)pomoRemainingMs / (float)pomoTotalMs;
+  if (frac < 0) frac = 0; if (frac > 1) frac = 1;
+  int finishX = 140 - (int)(frac * (140 - 64));
+  if (finishX < SCREEN_WIDTH + 6) {
+    display.drawFastVLine(finishX - 1, baseY - 24, 30, SSD1306_WHITE);
+    for (int yy = baseY - 22; yy <= baseY + 4; yy += 3)
+      for (int xx = 0; xx < 6; xx += 3)
+        if (((yy/3) + (xx/3)) & 1) display.fillRect(finishX + xx, yy, 3, 3, SSD1306_WHITE);
+  }
+  drawBigCar(cx, baseY);                                                      // the truck is the star
+  // timer as a small background readout
+  long ms = pomoRemainingMs < 0 ? 0 : pomoRemainingMs; int sc = ms / 1000;
+  char buf[8]; sprintf(buf, "%02d:%02d", sc/60, sc%60);
+  display.setTextColor(SSD1306_WHITE); display.setTextSize(1);
+  display.setCursor(SCREEN_WIDTH - 29, 2); display.print(buf);
+  display.setCursor(3, 2);
+  if (pomoPhase == 0) display.print("READY");
+  else if (pomoPhase == 1) { display.print("WORK L"); display.print(pomoSession); }
+  else { display.print("BREAK L"); display.print(pomoSession); }
+  display.setCursor(3, 57); display.print(pomoPhase == 0 ? "HOLD:GO  TAP:BACK" : "HOLD:STOP TAP:BACK");
   display.display();
 }
 
@@ -425,10 +522,9 @@ void drawCountdown() {
   time_t target = mktime(&tt); time_t now = time(nullptr);
   long days = (long)(difftime(target, now) / 86400.0);
   display.setTextSize(1); display.setCursor(7, 16); display.print(cdLabel);
-  display.setTextSize(3); display.setCursor(7, 28);
   if (days < 0) { display.setTextSize(2); display.setCursor(7, 30); display.print("PASSED"); }
-  else display.print(days);
-  if (days >= 0) { display.setTextSize(1); display.setCursor(80, 44); display.print("DAYS"); }
+  else { display.setTextSize(3); display.setCursor(7, 28); display.print(days);
+         display.setTextSize(1); display.setCursor(80, 44); display.print("DAYS"); }
   drawFooter("TAP:BACK");
   display.display();
 }
@@ -501,7 +597,6 @@ void loop() {
   unsigned long wInterval = g_haveWeather ? WEATHER_INTERVAL : 15000UL;
   if (millis() - lastWeatherFetch >= wInterval) { fetchWeather(); lastWeatherFetch = millis(); }
 
-  // timer
   if (!timerRunning && timerRemainingMs > 0 && timerLastSetMs != 0 && millis() - timerLastSetMs >= 3000) {
     timerRunning = true; timerTotalMs = timerRemainingMs; timerEndMs = millis() + timerRemainingMs; timerLastSetMs = 0;
   }
@@ -511,7 +606,6 @@ void loop() {
     else timerRemainingMs = rem;
   }
 
-  // pomodoro
   if (pomoPhase != 0) {
     long rem = (long)(pomoEndMs - millis());
     if (rem <= 0) {
@@ -530,11 +624,16 @@ void loop() {
 
   if (alerting && millis() - alertSince >= ALERT_TIMEOUT) alerting = false;
 
+  // idle -> sleep
+  if (!asleep && !alerting && millis() - lastInteraction >= SLEEP_TIMEOUT) goToSleep();
+
   // button
   int reading = digitalRead(BUTTON_PIN);
   if (reading == LOW && lastButtonState == HIGH) {
-    pressStart = millis(); longFired = false;
-    if (alerting) { alerting = false; longFired = true; digitalWrite(LED_PIN, LOW); lastInteraction = millis(); }
+    pressStart = millis(); longFired = false; lastInteraction = millis();
+    if (alerting)          { alerting = false; longFired = true; digitalWrite(LED_PIN, LOW); }
+    else if (asleep)       { wakeDisplay(); onWallpaper = true; longFired = true; blinkLed(); }   // wake -> wallpaper
+    else if (onWallpaper)  { onWallpaper = false; view = V_CLOCK; longFired = true; blinkLed(); } // unlock
   }
   if (reading == LOW && !longFired && millis() - pressStart >= LONG_PRESS_MS) { onHold(); longFired = true; }
   if (reading == HIGH && lastButtonState == LOW) {
@@ -547,21 +646,24 @@ void loop() {
   if (alerting) digitalWrite(LED_PIN, ((millis() / 250) % 2) ? HIGH : LOW);
   else if (ledOffAt != 0 && millis() >= ledOffAt) { digitalWrite(LED_PIN, LOW); ledOffAt = 0; }
 
-  // draw
-  if (alerting)             drawAlert();
-  else if (view == V_CLOCK) drawClock();
-  else if (view == V_MENU)  drawMenu();
-  else {
-    switch (currentPage) {
-      case 1: drawWeather();    break;
-      case 2: drawForecast();   break;
-      case 3: drawWorldClock(); break;
-      case 4: drawStopwatch();  break;
-      case 5: drawTimer();      break;
-      case 6: drawPomodoro();   break;
-      case 7: drawCountdown();  break;
-      case 8: drawSystem();     break;
-      default: drawSettings();  break;
+  // draw (skip entirely while asleep -- panel is off)
+  if (!asleep) {
+    if (onWallpaper)          drawWallpaper();
+    else if (alerting)        drawAlert();
+    else if (view == V_CLOCK) drawClock();
+    else if (view == V_MENU)  drawMenu();
+    else {
+      switch (currentPage) {
+        case 1: drawWeather();    break;
+        case 2: drawForecast();   break;
+        case 3: drawWorldClock(); break;
+        case 4: drawStopwatch();  break;
+        case 5: drawTimer();      break;
+        case 6: drawPomodoro();   break;
+        case 7: drawCountdown();  break;
+        case 8: drawSystem();     break;
+        default: drawSettings();  break;
+      }
     }
   }
 
